@@ -84,3 +84,5 @@ crashlytics-build.properties
 NativePlugin~/build/
 NativePlugin~/build_macos/
 NativePlugin~/build_linux/
+# Local CMake build folders (Windows)
+NativePlugin~/build-*/

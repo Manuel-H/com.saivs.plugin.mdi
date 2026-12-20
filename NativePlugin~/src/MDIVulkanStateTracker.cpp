@@ -44,6 +44,10 @@ namespace
     PFN_vkGetInstanceProcAddr s_loaderGipa = nullptr;
     PFN_vkGetDeviceProcAddr   s_loaderGdpa = nullptr;
 
+    // Last instance Unity resolved a function for (vkCreateDevice is resolved
+    // through it), needed to query the physical device's features.
+    std::atomic<VkInstance>   s_instance{VK_NULL_HANDLE};
+
     PFN_vkCreateDevice        s_origCreateDevice       = nullptr;
     PFN_vkBeginCommandBuffer  s_origBeginCommandBuffer = nullptr;
     PFN_vkCmdBindPipeline     s_origCmdBindPipeline    = nullptr;
@@ -100,10 +104,44 @@ namespace
     }
 
     // -------------------------------------------------------------------
-    // vkCreateDevice observation — records what Unity enabled, forwards the
-    // call untouched. Never patches the create info: this plugin has no
-    // retry-unpatched safety net, so observation only.
+    // vkCreateDevice — records what Unity enabled and switches on the two
+    // indirect-draw features the MDI path needs when the GPU has them but
+    // Unity didn't ask for them (Unity 6000.7 never enables multiDrawIndirect,
+    // so every drawCount > 1 was a spec violation that only worked by driver
+    // goodwill). Safety net: if the patched create call fails, the device is
+    // created again from Unity's untouched create info and the backend falls
+    // back to its loop.
     // -------------------------------------------------------------------
+
+    // The features Unity asked for: pEnabledFeatures or a VkPhysicalDeviceFeatures2
+    // in the pNext chain (never both). Null when neither is given.
+    VkPhysicalDeviceFeatures* RequestedFeatures(const VkDeviceCreateInfo* pCreateInfo)
+    {
+        if (pCreateInfo->pEnabledFeatures)
+            return const_cast<VkPhysicalDeviceFeatures*>(pCreateInfo->pEnabledFeatures);
+        for (const VkBaseInStructure* node = static_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
+             node != nullptr;
+             node = node->pNext)
+        {
+            if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
+                return &const_cast<VkPhysicalDeviceFeatures2*>(reinterpret_cast<const VkPhysicalDeviceFeatures2*>(node))->features;
+        }
+        return nullptr;
+    }
+
+    bool QuerySupportedFeatures(VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures* outFeatures)
+    {
+        VkInstance instance = s_instance.load();
+        if (!s_loaderGipa || instance == VK_NULL_HANDLE)
+            return false;
+        auto getFeatures = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(
+            s_loaderGipa(instance, "vkGetPhysicalDeviceFeatures"));
+        if (!getFeatures)
+            return false;
+        *outFeatures = {};
+        getFeatures(physicalDevice, outFeatures);
+        return true;
+    }
 
     VKAPI_ATTR VkResult VKAPI_CALL Hook_vkCreateDevice(
         VkPhysicalDevice physicalDevice,
@@ -112,6 +150,49 @@ namespace
         VkDevice* pDevice)
     {
         s_deviceInfo.observed = true;
+
+        VkPhysicalDeviceFeatures supported = {};
+        const bool knowSupport = QuerySupportedFeatures(physicalDevice, &supported);
+        VkPhysicalDeviceFeatures* requested = RequestedFeatures(pCreateInfo);
+        const bool wantMulti = knowSupport && supported.multiDrawIndirect == VK_TRUE &&
+                               !(requested && requested->multiDrawIndirect == VK_TRUE);
+        const bool wantFirst = knowSupport && supported.drawIndirectFirstInstance == VK_TRUE &&
+                               !(requested && requested->drawIndirectFirstInstance == VK_TRUE);
+
+        VkResult result = VK_SUCCESS;
+        bool patched = false;
+        if (wantMulti || wantFirst)
+        {
+            // Unity's features struct is patched in place for the call and put
+            // back afterwards, so Unity's own view of what it enabled stays as
+            // it was. Without any features struct, a copy of the create info
+            // gets one of its own.
+            VkDeviceCreateInfo info = *pCreateInfo;
+            VkPhysicalDeviceFeatures own = {};
+            VkPhysicalDeviceFeatures* target = requested;
+            if (!target)
+            {
+                target = &own;
+                info.pEnabledFeatures = &own;
+            }
+
+            const VkBool32 oldMulti = target->multiDrawIndirect;
+            const VkBool32 oldFirst = target->drawIndirectFirstInstance;
+            if (wantMulti)
+                target->multiDrawIndirect = VK_TRUE;
+            if (wantFirst)
+                target->drawIndirectFirstInstance = VK_TRUE;
+
+            result = s_origCreateDevice(physicalDevice, &info, pAllocator, pDevice);
+            target->multiDrawIndirect = oldMulti;
+            target->drawIndirectFirstInstance = oldFirst;
+            patched = result == VK_SUCCESS;
+            DebugLog("[MDI] vkCreateDevice with multiDrawIndirect=%d drawIndirectFirstInstance=%d added: %s\n",
+                     wantMulti ? 1 : 0, wantFirst ? 1 : 0, patched ? "ok" : "FAILED, retrying unpatched");
+        }
+
+        if (!patched)
+            result = s_origCreateDevice(physicalDevice, pCreateInfo, pAllocator, pDevice);
 
         for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i)
         {
@@ -139,6 +220,12 @@ namespace
             s_deviceInfo.multiDrawIndirect = features->multiDrawIndirect == VK_TRUE;
             s_deviceInfo.drawIndirectFirstInstance = features->drawIndirectFirstInstance == VK_TRUE;
         }
+        if (patched)
+        {
+            // What the device was really created with, not what Unity asked for.
+            s_deviceInfo.multiDrawIndirect = s_deviceInfo.multiDrawIndirect || wantMulti;
+            s_deviceInfo.drawIndirectFirstInstance = s_deviceInfo.drawIndirectFirstInstance || wantFirst;
+        }
 
         DebugLog("[MDI] vkCreateDevice observed: multiDrawIndirect=%d firstInstance=%d countExt=%d countCore=%d\n",
                  s_deviceInfo.multiDrawIndirect ? 1 : 0,
@@ -146,7 +233,7 @@ namespace
                  s_deviceInfo.drawIndirectCountExt ? 1 : 0,
                  s_deviceInfo.drawIndirectCountCore ? 1 : 0);
 
-        return s_origCreateDevice(physicalDevice, pCreateInfo, pAllocator, pDevice);
+        return result;
     }
 
     // -------------------------------------------------------------------
@@ -196,6 +283,9 @@ namespace
 
     VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL Hook_GetInstanceProcAddr(VkInstance instance, const char* pName)
     {
+        if (instance != VK_NULL_HANDLE)
+            s_instance.store(instance);
+
         PFN_vkVoidFunction orig = s_loaderGipa(instance, pName);
         if (!orig || !pName)
             return orig;

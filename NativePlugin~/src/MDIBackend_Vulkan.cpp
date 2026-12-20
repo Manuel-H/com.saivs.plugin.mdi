@@ -128,31 +128,15 @@ bool MDIBackend_Vulkan::Initialize(IUnityInterfaces* unityInterfaces)
         observed.observed ? "from observed device creation" : "heuristic — device creation not observed");
 
     // multiDrawIndirect: vkCmdDrawIndexedIndirect with drawCount > 1 requires
-    // the feature ENABLED at device creation. Observed truth when available,
-    // physical-device query otherwise (matches what Unity enables on every
-    // driver validated so far).
-    if (observed.observed)
-    {
-        _multiDrawIndirectSupported = observed.multiDrawIndirect;
-    }
-    else
-    {
-        auto vkGetPhysicalDeviceFeatures = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(
-            instance.getInstanceProcAddr(instance.instance, "vkGetPhysicalDeviceFeatures"));
-        if (vkGetPhysicalDeviceFeatures && instance.physicalDevice)
-        {
-            VkPhysicalDeviceFeatures features = {};
-            vkGetPhysicalDeviceFeatures(instance.physicalDevice, &features);
-            _multiDrawIndirectSupported = features.multiDrawIndirect == VK_TRUE;
-        }
-        else
-        {
-            _multiDrawIndirectSupported = false;
-        }
-    }
+    // the feature ENABLED at device creation. Only the observed device creation
+    // tells (the tracker enables it there when the GPU has it). Without that
+    // observation (plugin loaded after device init) the loop is used: Unity
+    // 6000.7 never enables the feature itself, so physical-device support says
+    // nothing about the device Unity created.
+    _multiDrawIndirectSupported = observed.observed && observed.multiDrawIndirect;
     DebugLog("[MDI] Vulkan multiDrawIndirect: %s (%s)\n",
         _multiDrawIndirectSupported ? "supported" : "NOT supported (will use loop fallback)",
-        observed.observed ? "from observed device creation" : "physical-device query");
+        observed.observed ? "from observed device creation" : "device creation not observed");
 
     _initialized = true;
     DebugLog("[MDI] Vulkan backend initialized\n");

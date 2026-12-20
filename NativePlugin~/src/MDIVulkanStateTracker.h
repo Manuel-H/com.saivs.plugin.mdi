@@ -26,6 +26,10 @@
 //    legal (NVIDIA returns pointers for unenabled extensions), and Unity
 //    creates the device as Vulkan 1.1 without VK_KHR_draw_indirect_count —
 //    the observation lets the backend gate the count path on facts.
+//    It also enables multiDrawIndirect and drawIndirectFirstInstance when the
+//    GPU supports them and Unity didn't request them (Unity never requests
+//    multiDrawIndirect), retrying with Unity's untouched create info if that
+//    fails.
 //
 // Registration must happen during UnityPluginLoad, before the graphics
 // device initializes; a late registration is reported by
