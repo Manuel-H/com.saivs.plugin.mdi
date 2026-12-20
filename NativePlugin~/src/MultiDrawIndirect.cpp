@@ -4,6 +4,7 @@
 #include "Unity/IUnityGraphics.h"
 #include "Unity/IUnityRenderingExtensions.h"
 #include "MDIBackend.h"
+#include <atomic>
 #include "MDIBackend_Stub.h"
 #include "MDILog.h"
 
@@ -27,6 +28,7 @@ static int               g_backendSupported = 0;
 // Pending params ring buffer — shared by D3D11/D3D12/Metal paths.
 // Not static — Metal backend reads it from its method-swizzling hook.
 MDIParams g_pending[MDI_MAX_PENDING] = {};
+std::atomic<bool> g_mdiForceLoop{false};
 static volatile int g_pendingCounter = 0;
 
 // Reserved event ID range — prevents clashes with Unity internals and other plugins
@@ -215,6 +217,7 @@ static void UNITY_INTERFACE_API OnRenderEventAndData(int eventID, void* data)
     if (data)
         g_pending[slot] = *static_cast<const MDIParams*>(data);
 
+    g_pending[slot].slot = static_cast<uint32_t>(slot);
     if (g_pending[slot].argsBuffer && g_pending[slot].maxDrawCount > 0)
         g_backend->ExecuteMDI(g_pending[slot]);
 
@@ -226,6 +229,14 @@ static void UNITY_INTERFACE_API OnRenderEventAndData(int eventID, void* data)
 // -----------------------------------------------------------------------
 // Exported C API
 // -----------------------------------------------------------------------
+
+// Forces the per-command loop on backends that would use a native multi-draw
+// (Vulkan). For measuring a driver's multi-draw against the loop.
+extern "C" void UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API
+MDI_SetForceLoop(int forceLoop)
+{
+    g_mdiForceLoop.store(forceLoop != 0, std::memory_order_relaxed);
+}
 
 extern "C" int UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API
 MDI_AllocSlot()
@@ -245,7 +256,8 @@ MDI_SetDummyArgsBuffer(void* nativePtr)
 #if defined(__APPLE__)
     MDIMetal_SetDummyArgsBuffer(nativePtr);
 #else
-    (void)nativePtr;
+    if (g_backend)
+        g_backend->SetDummyArgsBuffer(nativePtr);
 #endif
 }
 

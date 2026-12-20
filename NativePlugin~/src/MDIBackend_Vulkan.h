@@ -13,6 +13,7 @@ public:
     bool Initialize(IUnityInterfaces* unityInterfaces) override;
     void Shutdown() override;
     void ExecuteMDI(const MDIParams& params) override;
+    void SetDummyArgsBuffer(void* nativePtr) override { _dummyArgsBuffer = nativePtr; }
     void PrepareIndirectArgs(void* argsBuffer) override;
     bool IsSupported() const override;
 
@@ -22,6 +23,7 @@ private:
     IUnityGraphicsVulkanV2* _vulkan = nullptr;
     PFN_vkCmdDrawIndexedIndirect _vkCmdDrawIndexedIndirect = nullptr;
     PFN_vkCmdDrawIndexedIndirectCount _vkCmdDrawIndexedIndirectCount = nullptr;
+    void* _dummyArgsBuffer = nullptr; // Unity native ptr of the prime draws' args buffer
     bool _initialized = false;
     bool _multiDrawIndirectSupported = false;
 };

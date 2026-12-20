@@ -35,7 +35,7 @@ namespace Saivs.Graphics.Core.MDI
         private const string DLL_NAME = "GfxPluginMDI";
 #endif
         private const int INDIRECT_DRAW_INDEXED_ARGS_SIZE = 20; // 5 * sizeof(uint)
-        private const int MAX_PENDING = 256;
+        private const int MAX_PENDING = 4096;
 
         // Written into NativeMDIParams._pad. Native backends ignore it; the
         // WebGPU jslib backend uses it to validate ring slots when it
@@ -76,6 +76,20 @@ namespace Saivs.Graphics.Core.MDI
         [DllImport(DLL_NAME)] private static extern void MDI_SetParamsRing(IntPtr basePtr);
         [DllImport(DLL_NAME)] private static extern void MDI_SetDrawIndexBuffer(IntPtr nativePtr);
         [DllImport(DLL_NAME)] private static extern void MDI_SetLogCallback(IntPtr callback);
+        [DllImport(DLL_NAME)] private static extern void MDI_SetForceLoop(int forceLoop);
+
+        /// <summary>
+        /// Draws every command with its own native indirect draw even where the
+        /// GPU's multi-draw is enabled (Vulkan). For comparing a driver's
+        /// multi-draw with the loop; the result is drawn the same either way.
+        /// </summary>
+        public static void SetForceLoop(bool forceLoop)
+        {
+            EnsureInitialized();
+            if (!_supported) return;
+            try { MDI_SetForceLoop(forceLoop ? 1 : 0); }
+            catch (EntryPointNotFoundException) { }
+        }
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate void NativeLogDelegate(IntPtr utf8Msg);
@@ -103,6 +117,19 @@ namespace Saivs.Graphics.Core.MDI
 
         // Dummy args buffer (instanceCount=0) for the zero-pixel prime draw
         private static GraphicsBuffer _dummyArgsBuffer;
+
+        // GetNativeBufferPtr() synchronizes the main thread with the render
+        // thread (Unity docs: "a slow operation"). Calling it for every draw
+        // serialized CPU and GPU on mobile: on a Mali-G715 the GPU sat idle
+        // ~70% of the frame. The returned pointer is Unity's own buffer
+        // object, stable for the buffer's lifetime (the native side resolves
+        // the current VkBuffer/resource through AccessBuffer at draw time),
+        // so it is looked up once per buffer and cached here.
+        private static readonly System.Collections.Generic.Dictionary<GraphicsBuffer, IntPtr> _nativePtrs =
+            new System.Collections.Generic.Dictionary<GraphicsBuffer, IntPtr>();
+        private static readonly System.Collections.Generic.List<GraphicsBuffer> _stalePtrs =
+            new System.Collections.Generic.List<GraphicsBuffer>();
+        private const int NATIVE_PTR_PRUNE_THRESHOLD = 512;
 
         // Per-draw index buffer used by the Metal backend. Holds [0, 1, …, MAX_PENDING-1]
         // as uint32; the native swizzle re-binds it with offset = i*4 between each
@@ -132,24 +159,31 @@ namespace Saivs.Graphics.Core.MDI
         /// this value. Default is 65,536. Returns 0 on APIs that don't use the identity buffer
         /// (Vulkan, OpenGL, Metal).
         /// </summary>
+        // Backends without an identity buffer (Vulkan, Metal) report 0 from
+        // MDI_GetMaxInstanceCount, so "MaxInstanceCount < needed" was always
+        // true for callers and every frame resized (and logged, with a stack
+        // trace: expensive on Android). Remember the largest request instead.
+        private static uint _requestedMaxInstanceCount;
+
         public static uint MaxInstanceCount
         {
             get
             {
                 EnsureInitialized();
                 if (!_supported) return 0;
-                try { return MDI_GetMaxInstanceCount(); }
+                try { return Math.Max(MDI_GetMaxInstanceCount(), _requestedMaxInstanceCount); }
                 catch { return 0; }
             }
             set
             {
                 EnsureInitialized();
-                if (!_supported) return;
+                if (!_supported || value <= _requestedMaxInstanceCount) return;
                 try
                 {
+                    _requestedMaxInstanceCount = value;
                     if (MDI_SetMaxInstanceCount(value) == 0)
                         Debug.LogError($"[MDI] Failed to resize identity buffer to {value}.");
-                    else
+                    else if (MDI_GetMaxInstanceCount() > 0)
                         Debug.Log($"[MDI] Identity buffer resized to {value} entries.");
                 }
                 catch (Exception e)
@@ -242,14 +276,38 @@ namespace Saivs.Graphics.Core.MDI
             }
         }
 
+        // Cached GetNativeBufferPtr (see _nativePtrs). Released buffers are
+        // pruned once the cache grows, so recreated buffers don't pile up.
+        private static IntPtr NativePtr(GraphicsBuffer buffer)
+        {
+            if (_nativePtrs.TryGetValue(buffer, out IntPtr ptr))
+                return ptr;
+
+            if (_nativePtrs.Count >= NATIVE_PTR_PRUNE_THRESHOLD)
+            {
+                foreach (var pair in _nativePtrs)
+                    if (!pair.Key.IsValid())
+                        _stalePtrs.Add(pair.Key);
+                foreach (var stale in _stalePtrs)
+                    _nativePtrs.Remove(stale);
+                _stalePtrs.Clear();
+            }
+
+            ptr = buffer.GetNativeBufferPtr();
+            _nativePtrs[buffer] = ptr;
+            return ptr;
+        }
+
         public static void Dispose()
         {
+            _nativePtrs.Clear();
             if (_paramsRing.IsCreated)
                 _paramsRing.Dispose();
             _dummyArgsBuffer?.Dispose();
             _dummyArgsBuffer = null;
             _drawIndexBuffer?.Dispose();
             _drawIndexBuffer = null;
+            _requestedMaxInstanceCount = 0;
 
             DisposeIndexedState();
             DisposeMeshState();
@@ -304,15 +362,15 @@ namespace Saivs.Graphics.Core.MDI
 
             _paramsRing[slot] = new NativeMDIParams
             {
-                argsBuffer = bufferWithArgs.GetNativeBufferPtr(),
-                indexBuffer = indexBuffer.GetNativeBufferPtr(),
+                argsBuffer = NativePtr(bufferWithArgs),
+                indexBuffer = NativePtr(indexBuffer),
                 argsOffsetBytes = (uint)(argsStartIndex * INDIRECT_DRAW_INDEXED_ARGS_SIZE),
                 maxDrawCount = (uint)argsCount,
                 indexFormat = indexFormat,
                 topology = (uint)topology,
                 flags = flags,
                 _pad = MDI_RING_MAGIC,
-                countBuffer = countBuffer != null ? countBuffer.GetNativeBufferPtr() : IntPtr.Zero,
+                countBuffer = countBuffer != null ? NativePtr(countBuffer) : IntPtr.Zero,
                 countOffsetBytes = (uint)countOffsetBytes,
                 _pad2 = 0,
             };
@@ -359,7 +417,7 @@ namespace Saivs.Graphics.Core.MDI
             int slot = MDI_AllocSlot();
             _paramsRing[slot] = new NativeMDIParams
             {
-                argsBuffer = argsBuffer.GetNativeBufferPtr(),
+                argsBuffer = NativePtr(argsBuffer),
                 _pad = MDI_RING_MAGIC,
             };
             return (IntPtr)((NativeMDIParams*)_paramsRing.GetUnsafeReadOnlyPtr() + slot);

@@ -50,6 +50,12 @@ bool MDIVulkanStateTrackingActive();
 // command buffer was never seen by the hooks.
 bool MDIVulkanStateQuery(VkCommandBuffer cb, VkPipeline* outPipeline, VkBuffer* outIndexBuffer);
 
+// The last vkCmdDrawIndexedIndirect recorded on this command buffer (args
+// buffer + byte offset). The MDI event checks that it is its own prime draw:
+// only then are the bound pipeline and index buffer the ones the batch was
+// recorded with. False when the command buffer was never seen.
+bool MDIVulkanLastIndirectDraw(VkCommandBuffer cb, VkBuffer* outArgsBuffer, VkDeviceSize* outOffset);
+
 // What Unity's vkCreateDevice actually enabled (valid when observed=true).
 struct MDIVulkanDeviceInfo
 {

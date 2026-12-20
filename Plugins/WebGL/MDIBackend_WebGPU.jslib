@@ -33,7 +33,7 @@ var LibraryMDIWebGPU = {
 
   $MDIWGPU__postset: 'MDIWGPU.install();',
   $MDIWGPU: {
-    MAX_PENDING: 256,
+    MAX_PENDING: 4096, // matches MultiDrawIndirect.MAX_PENDING and MDI_MAX_PENDING
     ARGS_STRIDE: 20,          // sizeof(IndirectDrawIndexedArgs)
     RING_STRIDE_U32: 11,      // sizeof(NativeMDIParams) on wasm32 = 44 bytes
     MAGIC: 0x4D444921,        // must match MDI_RING_MAGIC in MultiDrawIndirect.cs

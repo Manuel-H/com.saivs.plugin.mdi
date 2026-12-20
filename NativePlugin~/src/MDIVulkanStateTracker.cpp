@@ -17,6 +17,8 @@ namespace
     {
         VkPipeline pipeline    = VK_NULL_HANDLE; // last graphics pipeline
         VkBuffer   indexBuffer = VK_NULL_HANDLE; // last bound index buffer
+        VkBuffer   lastIndirectArgs   = VK_NULL_HANDLE; // args buffer of the last indexed indirect draw
+        VkDeviceSize lastIndirectOffset = 0;            // its byte offset
     };
 
     // Binds are hot-path (thousands per frame, recorded from multiple threads
@@ -53,6 +55,65 @@ namespace
     PFN_vkCmdBindPipeline     s_origCmdBindPipeline    = nullptr;
     PFN_vkCmdBindIndexBuffer  s_origCmdBindIndexBuffer = nullptr;
     PFN_vkFreeCommandBuffers  s_origFreeCommandBuffers = nullptr;
+    PFN_vkCmdDrawIndexedIndirect s_origCmdDrawIndexedIndirect = nullptr;
+
+#ifdef MDI_DEBUG_LOG
+    // Debug builds: render passes begun per presented frame. Tile GPUs pay a
+    // full framebuffer store + load for every extra render pass.
+    // The bundled vulkan.h is minimal: pass-through signatures with opaque
+    // pointers (enums are 32-bit).
+    typedef void     (VKAPI_PTR *PFN_BeginRenderPass)(VkCommandBuffer, const void*, uint32_t);
+    typedef void     (VKAPI_PTR *PFN_BeginRenderPass2)(VkCommandBuffer, const void*, const void*);
+    typedef void     (VKAPI_PTR *PFN_BeginRendering)(VkCommandBuffer, const void*);
+    typedef VkResult (VKAPI_PTR *PFN_QueuePresent)(VkQueue, const void*);
+    PFN_BeginRenderPass  s_origCmdBeginRenderPass  = nullptr;
+    PFN_BeginRenderPass2 s_origCmdBeginRenderPass2 = nullptr;
+    PFN_BeginRendering   s_origCmdBeginRendering   = nullptr;
+    PFN_QueuePresent     s_origQueuePresentKHR     = nullptr;
+    std::atomic<uint32_t> s_passesThisFrame{0};
+    std::atomic<uint32_t> s_passesTotal{0};
+    std::atomic<uint32_t> s_framesCounted{0};
+    std::atomic<uint32_t> s_maxPasses{0};
+
+    void CountPass()
+    {
+        s_passesThisFrame.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    VKAPI_ATTR void VKAPI_CALL Hook_vkCmdBeginRenderPass(VkCommandBuffer cb, const void* info, uint32_t contents)
+    {
+        CountPass();
+        s_origCmdBeginRenderPass(cb, info, contents);
+    }
+
+    VKAPI_ATTR void VKAPI_CALL Hook_vkCmdBeginRenderPass2(VkCommandBuffer cb, const void* info, const void* sub)
+    {
+        CountPass();
+        s_origCmdBeginRenderPass2(cb, info, sub);
+    }
+
+    VKAPI_ATTR void VKAPI_CALL Hook_vkCmdBeginRendering(VkCommandBuffer cb, const void* info)
+    {
+        CountPass();
+        s_origCmdBeginRendering(cb, info);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL Hook_vkQueuePresentKHR(VkQueue queue, const void* info)
+    {
+        const uint32_t passes = s_passesThisFrame.exchange(0, std::memory_order_relaxed);
+        s_passesTotal.fetch_add(passes, std::memory_order_relaxed);
+        uint32_t prevMax = s_maxPasses.load(std::memory_order_relaxed);
+        while (passes > prevMax && !s_maxPasses.compare_exchange_weak(prevMax, passes)) {}
+        const uint32_t frames = s_framesCounted.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (frames == 120)
+        {
+            DebugLog("[MDI] render passes per frame: avg %.1f, max %u (120 frames)\n",
+                     s_passesTotal.exchange(0) / 120.0, s_maxPasses.exchange(0));
+            s_framesCounted.store(0);
+        }
+        return s_origQueuePresentKHR(queue, info);
+    }
+#endif
 
     VKAPI_ATTR VkResult VKAPI_CALL Hook_vkBeginCommandBuffer(
         VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo* pBeginInfo)
@@ -87,6 +148,19 @@ namespace
             shard.state[commandBuffer].indexBuffer = buffer;
         }
         s_origCmdBindIndexBuffer(commandBuffer, buffer, offset, indexType);
+    }
+
+    VKAPI_ATTR void VKAPI_CALL Hook_vkCmdDrawIndexedIndirect(
+        VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
+    {
+        {
+            Shard& shard = ShardFor(commandBuffer);
+            std::lock_guard<std::mutex> lock(shard.mutex);
+            CmdBufState& st = shard.state[commandBuffer];
+            st.lastIndirectArgs = buffer;
+            st.lastIndirectOffset = offset;
+        }
+        s_origCmdDrawIndexedIndirect(commandBuffer, buffer, offset, drawCount, stride);
     }
 
     VKAPI_ATTR void VKAPI_CALL Hook_vkFreeCommandBuffers(
@@ -260,6 +334,33 @@ namespace
             s_origCmdBindIndexBuffer = reinterpret_cast<PFN_vkCmdBindIndexBuffer>(orig);
             return reinterpret_cast<PFN_vkVoidFunction>(&Hook_vkCmdBindIndexBuffer);
         }
+#ifdef MDI_DEBUG_LOG
+        if (strcmp(name, "vkCmdBeginRenderPass") == 0)
+        {
+            s_origCmdBeginRenderPass = reinterpret_cast<PFN_BeginRenderPass>(orig);
+            return reinterpret_cast<PFN_vkVoidFunction>(&Hook_vkCmdBeginRenderPass);
+        }
+        if (strcmp(name, "vkCmdBeginRenderPass2") == 0 || strcmp(name, "vkCmdBeginRenderPass2KHR") == 0)
+        {
+            s_origCmdBeginRenderPass2 = reinterpret_cast<PFN_BeginRenderPass2>(orig);
+            return reinterpret_cast<PFN_vkVoidFunction>(&Hook_vkCmdBeginRenderPass2);
+        }
+        if (strcmp(name, "vkCmdBeginRendering") == 0 || strcmp(name, "vkCmdBeginRenderingKHR") == 0)
+        {
+            s_origCmdBeginRendering = reinterpret_cast<PFN_BeginRendering>(orig);
+            return reinterpret_cast<PFN_vkVoidFunction>(&Hook_vkCmdBeginRendering);
+        }
+        if (strcmp(name, "vkQueuePresentKHR") == 0)
+        {
+            s_origQueuePresentKHR = reinterpret_cast<PFN_QueuePresent>(orig);
+            return reinterpret_cast<PFN_vkVoidFunction>(&Hook_vkQueuePresentKHR);
+        }
+#endif
+        if (strcmp(name, "vkCmdDrawIndexedIndirect") == 0)
+        {
+            s_origCmdDrawIndexedIndirect = reinterpret_cast<PFN_vkCmdDrawIndexedIndirect>(orig);
+            return reinterpret_cast<PFN_vkVoidFunction>(&Hook_vkCmdDrawIndexedIndirect);
+        }
         if (strcmp(name, "vkFreeCommandBuffers") == 0)
         {
             s_origFreeCommandBuffers = reinterpret_cast<PFN_vkFreeCommandBuffers>(orig);
@@ -359,6 +460,17 @@ bool MDIVulkanStateQuery(VkCommandBuffer cb, VkPipeline* outPipeline, VkBuffer* 
     if (outPipeline)    *outPipeline = it->second.pipeline;
     if (outIndexBuffer) *outIndexBuffer = it->second.indexBuffer;
     return true;
+}
+
+bool MDIVulkanLastIndirectDraw(VkCommandBuffer cb, VkBuffer* outArgsBuffer, VkDeviceSize* outOffset)
+{
+    Shard& shard = ShardFor(cb);
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    auto it = shard.state.find(cb);
+    const bool found = it != shard.state.end();
+    if (outArgsBuffer) *outArgsBuffer = found ? it->second.lastIndirectArgs : VK_NULL_HANDLE;
+    if (outOffset)     *outOffset     = found ? it->second.lastIndirectOffset : 0;
+    return found;
 }
 
 const MDIVulkanDeviceInfo& MDIVulkanObservedDevice()

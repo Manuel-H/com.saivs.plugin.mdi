@@ -4,6 +4,10 @@
 
 #include <atomic>
 
+// MDI_SetForceLoop: draw every command with its own vkCmdDrawIndexedIndirect
+// even where multiDrawIndirect is enabled (A/B tests of a driver's multi-draw).
+extern std::atomic<bool> g_mdiForceLoop;
+
 // -----------------------------------------------------------------------
 // Initialize / Shutdown
 // -----------------------------------------------------------------------
@@ -270,15 +274,22 @@ void MDIBackend_Vulkan::ExecuteMDI(const MDIParams& params)
             DebugLog("[MDI] Vulkan: AccessBuffer failed for count buffer, using maxDrawCount\n");
     }
 
-    // Resolve the index buffer the batch was recorded against — only needed
-    // to verify the inherited state below actually belongs to our prime draw.
-    VkBuffer expectedIndexBuffer = VK_NULL_HANDLE;
-    if (params.indexBuffer)
+    // Resolve the prime draws' args buffer: the inherited state below is
+    // only ours if the last indexed indirect draw on this command buffer was
+    // this batch's prime draw (dummy args buffer at this slot's offset).
+    //
+    // This replaced comparing the bound index buffer with the mesh's
+    // GraphicsBuffer from Mesh.GetIndexBuffer(): on Android (Mali, Unity
+    // 6000.7) that wrapper resolved to one and the same VkBuffer for every
+    // mesh, so every batch was rejected as "foreign" and nothing was drawn
+    // (flickering, invisible meshes).
+    VkBuffer dummyArgs = VK_NULL_HANDLE;
+    if (_dummyArgsBuffer)
     {
-        UnityVulkanBuffer vkIndexBuffer = {};
-        if (_vulkan->AccessBuffer(params.indexBuffer, 0, 0,
-                kUnityVulkanResourceAccess_ObserveOnly, &vkIndexBuffer))
-            expectedIndexBuffer = vkIndexBuffer.buffer;
+        UnityVulkanBuffer vkDummy = {};
+        if (_vulkan->AccessBuffer(_dummyArgsBuffer, 0, 0,
+                kUnityVulkanResourceAccess_ObserveOnly, &vkDummy))
+            dummyArgs = vkDummy.buffer;
     }
 
     // AccessBuffer invalidates the recording state — must re-query
@@ -310,24 +321,38 @@ void MDIBackend_Vulkan::ExecuteMDI(const MDIParams& params)
         VkBuffer boundIndexBuffer = VK_NULL_HANDLE;
         MDIVulkanStateQuery(state.commandBuffer, &boundPipeline, &boundIndexBuffer);
 
+        VkBuffer lastArgs = VK_NULL_HANDLE;
+        VkDeviceSize lastOffset = 0;
+        MDIVulkanLastIndirectDraw(state.commandBuffer, &lastArgs, &lastOffset);
+
         const bool noState = (boundPipeline == VK_NULL_HANDLE || boundIndexBuffer == VK_NULL_HANDLE);
-        const bool foreignIndex = !noState && expectedIndexBuffer != VK_NULL_HANDLE &&
-                                  boundIndexBuffer != expectedIndexBuffer;
-        if (noState || foreignIndex)
+        const VkDeviceSize primeOffset = static_cast<VkDeviceSize>(params.slot) * 20u;
+        const bool notOurPrime = !noState && dummyArgs != VK_NULL_HANDLE &&
+                                 (lastArgs != dummyArgs || lastOffset != primeOffset);
+        if (noState || notOurPrime)
         {
             static std::atomic<uint32_t> s_skipCount{0};
             const uint32_t skips = s_skipCount.fetch_add(1, std::memory_order_relaxed) + 1;
             if (skips == 1 || (skips & 0x3F) == 0)
-                DebugLog("[MDI] Vulkan: skipping batch — %s (pipeline=%p, boundIB=%p, expectedIB=%p; %u skipped so far)\n",
+                DebugLog("[MDI] Vulkan: skipping batch — %s (pipeline=%p, lastArgs=%p@%llu, prime=%p@%llu; %u skipped so far)\n",
                          noState ? "prime draw state missing"
-                                 : "foreign index buffer bound (event deferred into another pass?)",
-                         (void*)boundPipeline, (void*)boundIndexBuffer, (void*)expectedIndexBuffer,
-                         skips);
+                                 : "last indirect draw is not this batch's prime draw (event deferred into another pass?)",
+                         (void*)boundPipeline, (void*)lastArgs, (unsigned long long)lastOffset,
+                         (void*)dummyArgs, (unsigned long long)primeOffset, skips);
             return;
         }
     }
 
     const uint32_t stride = 20; // 5 * sizeof(uint32_t) = IndirectDrawIndexedArgs
+
+#ifdef MDI_DEBUG_LOG
+    {
+        static std::atomic<uint32_t> s_drawn{0};
+        const uint32_t drawn = s_drawn.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (drawn == 1 || (drawn & 0xFFF) == 0)
+            DebugLog("[MDI] Vulkan: %u batches drawn so far\n", drawn);
+    }
+#endif
 
     if (useGpuCount && countResolved)
     {
@@ -343,7 +368,7 @@ void MDIBackend_Vulkan::ExecuteMDI(const MDIParams& params)
             stride
         );
     }
-    else if (_multiDrawIndirectSupported)
+    else if (_multiDrawIndirectSupported && !g_mdiForceLoop.load(std::memory_order_relaxed))
     {
         // Hardware multi-draw: single call with drawCount > 1
         _vkCmdDrawIndexedIndirect(
@@ -374,5 +399,9 @@ void MDIBackend_Vulkan::ExecuteMDI(const MDIParams& params)
 
 bool MDIBackend_Vulkan::IsSupported() const
 {
-    return _initialized && _vkCmdDrawIndexedIndirect != nullptr;
+    // Only with the interception in place: the raw draws inherit the pipeline and index buffer of the prime draw, and
+    // only the hooked vkCmd* calls can check those. If the plugin loaded after Unity created its device (Android loads
+    // GfxPlugin libraries lazily unless they are preloaded), report unsupported so callers use their own fallback
+    // instead of drawing with unknown state (seen on a Pixel 8 Pro: flickering meshes, then VK_ERROR_DEVICE_LOST).
+    return _initialized && _vkCmdDrawIndexedIndirect != nullptr && MDIVulkanObservedDevice().observed;
 }
